@@ -147,6 +147,92 @@ function computeMatchStatus(format, course, match, players) {
 }
 
 // =====================================================
+// SKINS CALCULATOR
+// returns { holeResults[18], skinsByPid, dollarsByPid, totalCarry, totalSkinsWon }
+// holeResults[h] = { status: 'pending'|'carry'|'won'|'void', winner?, skinsWon?, tiedPids?, lowestNet? }
+// =====================================================
+function computeSkins(game, course, roundMatches, players) {
+  const out = {
+    holeResults: new Array(18).fill(null).map(() => ({ status: "pending" })),
+    skinsByPid: {},
+    dollarsByPid: {},
+    totalCarry: 0,
+    totalSkinsWon: 0,
+  };
+  if (!game || !course || !game.playerIds?.length) return out;
+
+  const pids = game.playerIds;
+  pids.forEach((pid) => {
+    out.skinsByPid[pid] = 0;
+    out.dollarsByPid[pid] = 0;
+  });
+
+  // Stroke allocation if using handicap
+  let strokesByPid = {};
+  if (game.useHandicap) {
+    const hcps = {};
+    pids.forEach((pid) => {
+      const p = players.find((x) => x.id === pid);
+      hcps[pid] = p?.handicap ?? 0;
+    });
+    strokesByPid = getIndividualStrokes(hcps, course.si);
+  }
+
+  // For each player, find their gross score per hole from any match in this round
+  const grossByPid = {};
+  pids.forEach((pid) => { grossByPid[pid] = new Array(18).fill(null); });
+  for (const m of roundMatches) {
+    for (const pid of pids) {
+      const arr = m.scores?.[pid];
+      if (!arr) continue;
+      for (let h = 0; h < 18; h++) {
+        if (arr[h] != null && arr[h] !== "" && grossByPid[pid][h] == null) {
+          grossByPid[pid][h] = parseFloat(arr[h]);
+        }
+      }
+    }
+  }
+
+  // Walk holes; track carry
+  let carry = 0;
+  for (let h = 0; h < 18; h++) {
+    const allFilled = pids.every((pid) => grossByPid[pid][h] != null && !isNaN(grossByPid[pid][h]));
+    if (!allFilled) {
+      out.holeResults[h] = { status: "pending", carry };
+      continue;
+    }
+    const nets = {};
+    pids.forEach((pid) => {
+      const strokes = game.useHandicap ? (strokesByPid[pid]?.[h] ?? 0) : 0;
+      nets[pid] = grossByPid[pid][h] - strokes;
+    });
+    const lowestNet = Math.min(...Object.values(nets));
+    const lowPids = pids.filter((pid) => nets[pid] === lowestNet);
+    if (lowPids.length === 1) {
+      const winner = lowPids[0];
+      const skinsWon = 1 + carry;
+      out.skinsByPid[winner] += skinsWon;
+      out.totalSkinsWon += skinsWon;
+      out.holeResults[h] = { status: "won", winner, skinsWon, lowestNet, nets };
+      carry = 0;
+    } else {
+      out.holeResults[h] = { status: "carry", tiedPids: lowPids, lowestNet, nets };
+      carry += 1;
+    }
+  }
+  out.totalCarry = carry;
+
+  // Compute dollars: each skin won = skin_value × (N-1) won from others.
+  const N = pids.length;
+  pids.forEach((pid) => {
+    const own = out.skinsByPid[pid];
+    const others = out.totalSkinsWon - own;
+    out.dollarsByPid[pid] = (own * (N - 1) - others) * game.skinValue;
+  });
+  return out;
+}
+
+// =====================================================
 // MAIN COMPONENT
 // =====================================================
 export default function TripPage({ params }) {
@@ -167,16 +253,20 @@ export default function TripPage({ params }) {
     removeMatch,
     setManualResult,
     setHoleScore,
+    skinsByRound,
+    upsertSkinsGame,
+    removeSkinsGame,
   } = useTripData(tripCode);
 
   // Local UI state
-  const [view, setView] = useState("roster");
+  const [view, setView] = useState("teams");
   const [editTi, setEditTi] = useState(null);
   const [editTv, setEditTv] = useState("");
   const [pf, setPf] = useState({ name: "", hcp: "" });
   const [modal, setModal] = useState(null);
   const [scoring, setScoring] = useState(null);
   const [editCourse, setEditCourse] = useState(null);
+  const [skinsModal, setSkinsModal] = useState(null); // { rid, playerIds, skinValue, useHandicap }
 
   const tp = (ti) => players.filter((p) => p.team === ti);
   const pById = (id) => players.find((p) => p.id === id);
@@ -729,6 +819,140 @@ export default function TripPage({ params }) {
         })}
 
         <button style={{ ...S.btn("ghost"), width: "100%", marginTop: 6 }} onClick={() => setModal({ rid, sideA: [], sideB: [] })}>+ Add Match</button>
+
+        {rid !== 1 && renderSkinsSection(rid)}
+      </div>
+    );
+  };
+
+  const renderSkinsSection = (rid) => {
+    const game = skinsByRound?.[rid];
+    const course = courses[rid];
+    if (!game) {
+      return (
+        <div style={{ ...S.card, marginTop: 18, borderColor: "rgba(201,168,76,0.18)" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 8 }}>
+            <span style={{ fontFamily: "'Playfair Display', serif", fontSize: 15, fontWeight: 700, color: "#c9a84c" }}>Skins Pot</span>
+            <span style={{ fontSize: 10, color: "#4a6a54", letterSpacing: 1, textTransform: "uppercase" }}>Side Bet</span>
+          </div>
+          <div style={{ fontSize: 11, color: "#9aa490", marginBottom: 10 }}>Auto-calculated from scores. Lowest net wins the skin. Ties carry to the next hole.</div>
+          <button style={{ ...S.btn("ghost"), width: "100%" }} onClick={() => {
+            const drafted = players.filter((p) => p.team !== null).map((p) => p.id);
+            setSkinsModal({ rid, playerIds: drafted, skinValue: 1, useHandicap: true });
+          }}>Set up Skins for R{rid}</button>
+        </div>
+      );
+    }
+    const skins = course ? computeSkins(game, course, matches[rid] || [], players) : null;
+    if (!skins) return null;
+    const N = game.playerIds.length;
+    const pInGame = game.playerIds.map((pid) => pById(pid)).filter(Boolean);
+    const sorted = [...pInGame].sort((a, b) => (skins.dollarsByPid[b.id] ?? 0) - (skins.dollarsByPid[a.id] ?? 0));
+    return (
+      <div style={{ ...S.card, marginTop: 18, borderColor: "rgba(201,168,76,0.3)" }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 4 }}>
+          <span style={{ fontFamily: "'Playfair Display', serif", fontSize: 15, fontWeight: 700, color: "#c9a84c" }}>Skins Pot</span>
+          <span style={{ fontSize: 11, color: "#9aa490" }}>${game.skinValue}/skin · {N} in · {game.useHandicap ? "with strokes" : "scratch"}</span>
+        </div>
+        <div style={{ display: "flex", gap: 14, padding: "8px 0", borderBottom: "1px solid rgba(255,255,255,0.05)", marginBottom: 8 }}>
+          <div><div style={{ fontSize: 9, color: "#4a6a54", letterSpacing: 1, textTransform: "uppercase" }}>Won</div><div style={{ fontSize: 16, fontWeight: 700, color: "#c9a84c", fontFamily: "'Playfair Display', serif" }}>{skins.totalSkinsWon}</div></div>
+          <div><div style={{ fontSize: 9, color: "#4a6a54", letterSpacing: 1, textTransform: "uppercase" }}>Carry</div><div style={{ fontSize: 16, fontWeight: 700, color: skins.totalCarry > 0 ? "#5ecea0" : "#9aa490", fontFamily: "'Playfair Display', serif" }}>+{skins.totalCarry}</div></div>
+        </div>
+        {sorted.map((p) => {
+          const skinsWon = skins.skinsByPid[p.id] || 0;
+          const dollars = skins.dollarsByPid[p.id] || 0;
+          const sign = dollars > 0 ? "+" : dollars < 0 ? "" : "";
+          const dollarColor = dollars > 0 ? "#5ecea0" : dollars < 0 ? "#cc6688" : "#9aa490";
+          return (
+            <div key={p.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "5px 0", fontSize: 12 }}>
+              <span><span style={{ color: TL[p.team ?? 0] }}>●</span> {p.name}</span>
+              <span style={{ color: "#9aa490" }}>{skinsWon} skin{skinsWon !== 1 ? "s" : ""}</span>
+              <span style={{ color: dollarColor, fontWeight: 600, minWidth: 56, textAlign: "right" }}>{sign}${Math.abs(dollars).toFixed(2)}</span>
+            </div>
+          );
+        })}
+        <div style={{ marginTop: 10, borderTop: "1px solid rgba(255,255,255,0.05)", paddingTop: 8 }}>
+          <div style={{ fontSize: 9, color: "#4a6a54", letterSpacing: 1, textTransform: "uppercase", marginBottom: 6 }}>Hole by Hole</div>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(9, 1fr)", gap: 4 }}>
+            {skins.holeResults.map((r, h) => {
+              let bg = "rgba(255,255,255,0.04)";
+              let label = "";
+              let color = "#3a4a3a";
+              if (r.status === "won") {
+                const winner = pById(r.winner);
+                bg = `${TC[winner?.team ?? 0]}40`;
+                color = TL[winner?.team ?? 0];
+                label = winner?.name?.split(" ")[0]?.slice(0, 4) ?? "?";
+              } else if (r.status === "carry") {
+                bg = "rgba(201,168,76,0.15)";
+                color = "#c9a84c";
+                label = "carry";
+              }
+              return (
+                <div key={h} style={{ background: bg, borderRadius: 4, padding: "5px 2px", textAlign: "center", minHeight: 32 }}>
+                  <div style={{ fontSize: 8, color: "#4a6a54" }}>{h + 1}</div>
+                  <div style={{ fontSize: 8, color, fontWeight: 600 }}>{label}</div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+        <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
+          <button style={{ ...S.btn("ghost"), flex: 1 }} onClick={() => setSkinsModal({ rid, playerIds: [...game.playerIds], skinValue: game.skinValue, useHandicap: game.useHandicap, gameId: game.id })}>Edit Pot</button>
+          <button style={{ ...S.btn("ghost"), flex: 1, color: "#cc6688", borderColor: "rgba(204,0,102,0.3)" }} onClick={() => { if (confirm("Remove skins pot?")) removeSkinsGame(game.id); }}>Clear</button>
+        </div>
+      </div>
+    );
+  };
+
+  const renderSkinsModal = () => {
+    if (!skinsModal) return null;
+    const draftedPlayers = players.filter((p) => p.team !== null);
+    const toggle = (pid) => setSkinsModal((prev) => ({ ...prev, playerIds: prev.playerIds.includes(pid) ? prev.playerIds.filter((x) => x !== pid) : [...prev.playerIds, pid] }));
+    return (
+      <div style={S.overlay} onClick={(e) => e.target === e.currentTarget && setSkinsModal(null)}>
+        <div style={S.modalBox}>
+          <div style={{ fontFamily: "'Playfair Display', serif", fontSize: 17, fontWeight: 700, color: "#c9a84c", marginBottom: 4 }}>Skins Pot · R{skinsModal.rid}</div>
+          <div style={{ fontSize: 11, color: "#9aa490", marginBottom: 16 }}>Lowest net per hole wins. Ties carry. App reads scores from this round's match entries.</div>
+          <div style={{ fontSize: 10, fontWeight: 600, color: "#6a8a74", textTransform: "uppercase", letterSpacing: 2, marginBottom: 8 }}>Players In ({skinsModal.playerIds.length})</div>
+          <div style={{ display: "flex", flexWrap: "wrap", marginBottom: 16 }}>
+            {draftedPlayers.map((p) => {
+              const sel = skinsModal.playerIds.includes(p.id);
+              return (
+                <div key={p.id} style={S.chip(p.team ?? 0, sel)} onClick={() => toggle(p.id)}>
+                  <div style={{ width: 6, height: 6, borderRadius: "50%", background: sel ? "#fff" : TC[p.team ?? 0] }} />
+                  {p.name} ({p.handicap})
+                </div>
+              );
+            })}
+          </div>
+          <div style={{ display: "flex", gap: 10, marginBottom: 16 }}>
+            <div style={{ flex: 1 }}>
+              <div style={{ fontSize: 10, fontWeight: 600, color: "#6a8a74", textTransform: "uppercase", letterSpacing: 2, marginBottom: 6 }}>$ per Skin</div>
+              <input type="number" min="0" step="0.5" style={S.inp} value={skinsModal.skinValue} onChange={(e) => setSkinsModal((p) => ({ ...p, skinValue: parseFloat(e.target.value) || 0 }))} />
+            </div>
+            <div style={{ flex: 1 }}>
+              <div style={{ fontSize: 10, fontWeight: 600, color: "#6a8a74", textTransform: "uppercase", letterSpacing: 2, marginBottom: 6 }}>Use Handicap</div>
+              <div style={{ display: "flex", gap: 6 }}>
+                <button style={S.rBtn(skinsModal.useHandicap, "#5ecea0")} onClick={() => setSkinsModal((p) => ({ ...p, useHandicap: true }))}>Strokes</button>
+                <button style={S.rBtn(!skinsModal.useHandicap, "#c9a84c")} onClick={() => setSkinsModal((p) => ({ ...p, useHandicap: false }))}>Scratch</button>
+              </div>
+            </div>
+          </div>
+          {skinsModal.playerIds.length >= 2 && (
+            <div style={{ fontSize: 11, color: "#9aa490", marginBottom: 12, padding: "8px 10px", background: "rgba(0,0,0,0.2)", borderRadius: 6 }}>
+              Each player risks up to <strong style={{ color: "#c9a84c" }}>${(skinsModal.playerIds.length - 1) * skinsModal.skinValue * 18}</strong> over the round.
+            </div>
+          )}
+          <div style={{ display: "flex", gap: 10 }}>
+            <button style={{ ...S.btn(), flex: 1 }} onClick={() => setSkinsModal(null)}>Cancel</button>
+            <button style={{ ...S.btn("gold"), flex: 2, opacity: skinsModal.playerIds.length < 2 ? 0.4 : 1 }} onClick={async () => {
+              if (skinsModal.playerIds.length < 2) return;
+              await upsertSkinsGame(skinsModal.rid, skinsModal.playerIds, skinsModal.skinValue, skinsModal.useHandicap);
+              setSkinsModal(null);
+            }}>Save Pot</button>
+          </div>
+        </div>
       </div>
     );
   };
@@ -774,8 +998,7 @@ export default function TripPage({ params }) {
   };
 
   const TABS = [
-    { id: "roster", label: "Roster" },
-    { id: "draft", label: "Draft" },
+    { id: "teams", label: "Teams" },
     { id: "board", label: "Board" },
     { id: "r1", label: "R1" },
     { id: "r2", label: "R2" },
@@ -807,8 +1030,7 @@ export default function TripPage({ params }) {
       </div>
 
       <div style={S.content}>
-        {view === "roster" && renderRoster()}
-        {view === "draft" && renderDraft()}
+        {view === "teams" && renderDraft()}
         {view === "board" && renderBoard()}
         {view === "r1" && renderRound(1)}
         {view === "r2" && renderRound(2)}
@@ -817,6 +1039,7 @@ export default function TripPage({ params }) {
       </div>
 
       {renderModal()}
+      {renderSkinsModal()}
     </div>
   );
 }

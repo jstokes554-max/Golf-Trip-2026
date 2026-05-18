@@ -82,6 +82,7 @@ export function useTripData(tripCode) {
   const [coursesRaw, setCoursesRaw] = useState([]);
   const [matchesRaw, setMatchesRaw] = useState([]);
   const [scoresRaw, setScoresRaw] = useState([]);
+  const [skinsRaw, setSkinsRaw] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
@@ -114,16 +115,18 @@ export function useTripData(tripCode) {
       setTrip(tripRow);
 
       // 2. Load all related rows in parallel
-      const [pl, co, ma] = await Promise.all([
+      const [pl, co, ma, sk] = await Promise.all([
         sb.from("players").select("*").eq("trip_id", tripRow.id),
         sb.from("courses").select("*").eq("trip_id", tripRow.id),
         sb.from("matches").select("*").eq("trip_id", tripRow.id),
+        sb.from("skins_games").select("*").eq("trip_id", tripRow.id),
       ]);
 
       if (!mounted) return;
       setPlayers(pl.data || []);
       setCoursesRaw(co.data || []);
       setMatchesRaw(ma.data || []);
+      setSkinsRaw(sk.data || []);
 
       // 3. Load scores for those matches
       const matchIds = (ma.data || []).map((m) => m.id);
@@ -172,6 +175,11 @@ export function useTripData(tripCode) {
             setScoresRaw((prev) => applyRowChange(prev, payload, scoreKeyOf));
           }
         )
+        .on(
+          "postgres_changes",
+          { event: "*", schema: "public", table: "skins_games", filter: tripFilter },
+          (payload) => setSkinsRaw((prev) => applyRowChange(prev, payload))
+        )
         .subscribe();
     }
 
@@ -193,6 +201,18 @@ export function useTripData(tripCode) {
     () => reshapeMatches(matchesRaw, scoresRaw),
     [matchesRaw, scoresRaw]
   );
+  const skinsByRound = useMemo(() => {
+    const out = { 1: null, 2: null, 3: null, 4: null };
+    for (const s of skinsRaw) {
+      out[s.round_id] = {
+        id: s.id,
+        playerIds: s.player_ids || [],
+        skinValue: parseFloat(s.skin_value),
+        useHandicap: s.use_handicap,
+      };
+    }
+    return out;
+  }, [skinsRaw]);
 
   // ===================================================
   // MUTATIONS
@@ -305,12 +325,36 @@ export function useTripData(tripCode) {
       );
   }, []);
 
+  const upsertSkinsGame = useCallback(
+    async (roundId, playerIds, skinValue, useHandicap) => {
+      if (!tripId) return;
+      await getSupabase()
+        .from("skins_games")
+        .upsert(
+          {
+            trip_id: tripId,
+            round_id: roundId,
+            player_ids: playerIds,
+            skin_value: skinValue,
+            use_handicap: useHandicap,
+          },
+          { onConflict: "trip_id,round_id" }
+        );
+    },
+    [tripId]
+  );
+
+  const removeSkinsGame = useCallback(async (gameId) => {
+    await getSupabase().from("skins_games").delete().eq("id", gameId);
+  }, []);
+
   return {
     trip,
     players,
     teamNames,
     courses,
     matches,
+    skinsByRound,
     loading,
     error,
     // mutations
@@ -323,5 +367,7 @@ export function useTripData(tripCode) {
     removeMatch,
     setManualResult,
     setHoleScore,
+    upsertSkinsGame,
+    removeSkinsGame,
   };
 }
